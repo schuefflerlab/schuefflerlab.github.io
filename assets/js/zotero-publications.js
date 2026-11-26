@@ -1,6 +1,6 @@
 const zoteroGroupID = '2938862';
 const zoteroCollectionKey = 'H4TUEY6S';
-const accessKey = 'TbhYOPqtA9CDpuQKxxUUevfx';
+const accessKey = 'W7OEUMtIaTS51E2TUs0TgrO9';
 const zoteroEndpoint = `https://api.zotero.org/groups/${zoteroGroupID}/collections/${zoteroCollectionKey}/items`;
 
 function escapeHtml(text) {
