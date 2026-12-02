@@ -152,6 +152,7 @@ function createPublicationHtml(item, query) {
   if (data.DOI) {
     links.push(`doi: <a href="https://doi.org/${encodeURIComponent(data.DOI)}" target="_blank" rel="noopener">${data.DOI}</a>`);
   }
+  links.push(...createImpactHtml(item));
   if (data.url) {
     links.push(`<a href="${escapeHtml(data.url)}" target="_blank" rel="noopener">read article...</a>`);
   }
@@ -175,6 +176,114 @@ function createPublicationHtml(item, query) {
       </div>
     </li>
   `;
+}
+
+// ---- Journal impact: static JIF map (journal-impact-factors.js) + OpenAlex 2-year mean citedness ----
+
+function normalizeJournalName(name) {
+  return (name || '').toLowerCase().replace(/&/g, 'and').replace(/^the\s+/, '').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+const staticImpactFactors = new Map(
+  Object.entries(window.journalImpactFactors || {}).map(([name, value]) => [normalizeJournalName(name), value])
+);
+
+function getStaticImpactFactor(item) {
+  const value = staticImpactFactors.get(normalizeJournalName(item.data?.publicationTitle));
+  return typeof value === 'number' ? value : null;
+}
+
+// journal name -> ISSNs seen on any of its items, so items without an ISSN in Zotero still get matched
+const issnsByJournal = new Map();
+
+function parseIssns(item) {
+  return ((item.data?.ISSN || '').toUpperCase().match(/\d{4}-?\d{3}[\dX]/g) || [])
+    .map((issn) => issn.replace(/^(\d{4})-?/, '$1-'));
+}
+
+function collectJournalIssns(publications) {
+  for (const item of publications) {
+    const name = normalizeJournalName(item.data?.publicationTitle);
+    if (!name) continue;
+    if (!issnsByJournal.has(name)) issnsByJournal.set(name, new Set());
+    parseIssns(item).forEach((issn) => issnsByJournal.get(name).add(issn));
+  }
+}
+
+function getIssns(item) {
+  const own = parseIssns(item);
+  return [...new Set([...own, ...(issnsByJournal.get(normalizeJournalName(item.data?.publicationTitle)) || [])])];
+}
+
+const openAlexCacheKey = 'openalex-journal-citedness';
+const openAlexCacheMaxAge = 30 * 24 * 60 * 60 * 1000; // values change yearly; refresh monthly
+let openAlexCitedness = readOpenAlexCache(); // ISSN -> 2yr_mean_citedness (null if unknown)
+
+function readOpenAlexCache() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(openAlexCacheKey));
+    if (cached && Date.now() - cached.time < openAlexCacheMaxAge) return cached.values || {};
+  } catch (error) {
+    // ignore
+  }
+  return {};
+}
+
+function writeOpenAlexCache() {
+  try {
+    localStorage.setItem(openAlexCacheKey, JSON.stringify({ time: Date.now(), values: openAlexCitedness }));
+  } catch (error) {
+    // caching is optional
+  }
+}
+
+function getOpenAlexCitedness(item) {
+  for (const issn of getIssns(item)) {
+    if (typeof openAlexCitedness[issn] === 'number') return openAlexCitedness[issn];
+  }
+  return null;
+}
+
+// Looks up all journals not yet known in one or a few batched OpenAlex requests. Returns true if anything changed.
+async function fetchOpenAlexCitedness(publications) {
+  const missing = new Set();
+  for (const item of publications) {
+    if (item.data?.itemType !== 'journalArticle') continue;
+    const issns = getIssns(item);
+    if (issns.length && !issns.some((issn) => issn in openAlexCitedness)) issns.forEach((issn) => missing.add(issn));
+  }
+  if (!missing.size) return false;
+
+  const issns = [...missing];
+  for (let i = 0; i < issns.length; i += 50) {
+    const batch = issns.slice(i, i + 50);
+    const url = `https://api.openalex.org/sources?filter=issn:${batch.join('|')}&select=issn,summary_stats&per_page=100`;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`OpenAlex fetch failed: ${response.status} ${response.statusText}`);
+    const { results = [] } = await response.json();
+    for (const issn of batch) openAlexCitedness[issn] = null; // remember misses too
+    for (const source of results) {
+      const value = source.summary_stats?.['2yr_mean_citedness'];
+      for (const issn of source.issn || []) openAlexCitedness[issn.toUpperCase()] = typeof value === 'number' ? value : null;
+    }
+  }
+  writeOpenAlexCache();
+  return true;
+}
+
+function createImpactHtml(item) {
+  if (item.data?.itemType !== 'journalArticle') return [];
+  const parts = [];
+  const jif = getStaticImpactFactor(item);
+  if (jif !== null) {
+    const year = window.journalImpactFactorYear ? ` ${window.journalImpactFactorYear}` : '';
+    parts.push(`<span class="publication-impact" title="Journal Impact Factor (Clarivate JCR${year})">IF ${jif.toFixed(1)}</span>`);
+  }
+  const citedness = getOpenAlexCitedness(item);
+  if (citedness !== null) {
+    parts.push(`<span class="publication-impact" title="OpenAlex 2-year mean citedness of the journal">OpenAlex ${citedness.toFixed(1)}</span>`);
+  }
+  return parts;
 }
 
 function getPublicationImageUrl(children) {
@@ -249,7 +358,7 @@ function hydratePublicationImages(container) {
 
 const pageSize = 25; // small pages are answered much faster by the Zotero API and are fetched in parallel
 const cacheKey = `zotero-publications:${zoteroGroupID}:${zoteroCollectionKey}`;
-const cacheFormat = 1;
+const cacheFormat = 2; // bump when slimItem keeps different fields
 
 async function fetchPage(baseUrl, start) {
   const url = `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}limit=${pageSize}&start=${start}&v=3&key=${accessKey}&format=json`;
@@ -292,7 +401,7 @@ async function fetchLibraryVersion() {
 function slimItem(item) {
   const d = item.data || {};
   const fields = ['itemType', 'title', 'shortTitle', 'creators', 'publicationTitle', 'bookTitle', 'conferenceName',
-    'meetingName', 'repository', 'date', 'accessDate', 'DOI', 'url', 'archiveLocation', 'parentItem', 'contentType'];
+    'meetingName', 'repository', 'date', 'accessDate', 'DOI', 'ISSN', 'url', 'archiveLocation', 'parentItem', 'contentType'];
   const data = {};
   for (const field of fields) if (d[field]) data[field] = d[field];
   const enclosure = item.links?.enclosure?.href;
@@ -331,6 +440,7 @@ function preparePublications(items) {
     byParent.get(parent).push(attachment);
   }
   const publications = filterPublications(items);
+  collectJournalIssns(publications);
   for (const item of publications) {
     item.imageUrl = getPublicationImageUrl(byParent.get(item.key));
     item.timestamp = computePublicationTimestamp(item);
@@ -439,11 +549,12 @@ async function renderZoteroPublications() {
 
   // 2) Refresh from Zotero; skip the full download if the library version is unchanged.
   try {
-    if (cached?.version && (await fetchLibraryVersion()) === cached.version) return;
-    const result = await fetchAllPages(zoteroEndpoint, cached?.total);
-    writeCache(result);
-    publications = preparePublications(result.items);
-    render();
+    if (!cached?.version || (await fetchLibraryVersion()) !== cached.version) {
+      const result = await fetchAllPages(zoteroEndpoint, cached?.total);
+      writeCache(result);
+      publications = preparePublications(result.items);
+      render();
+    }
   } catch (error) {
     if (!cached) {
       container.innerHTML = `<p>Failed to load publications: ${escapeHtml(error.message)}</p>`;
@@ -453,6 +564,13 @@ async function renderZoteroPublications() {
   } finally {
     searchInput.disabled = false;
     peerReviewedInput.disabled = false;
+  }
+
+  // 3) Add OpenAlex journal metrics for journals not yet in the (monthly) cache.
+  try {
+    if (await fetchOpenAlexCitedness(publications)) render();
+  } catch (error) {
+    console.warn('Failed to load OpenAlex journal metrics', error);
   }
 }
 
