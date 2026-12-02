@@ -14,5 +14,4 @@ permalink: /research/
 
 <div id="zotero-publications"></div>
 
-<script src="{{ '/assets/js/journal-impact-factors.js' | relative_url }}"></script>
 <script src="{{ '/assets/js/zotero-publications.js' | relative_url }}"></script>
