@@ -159,7 +159,7 @@ function createPublicationHtml(item, query) {
     links.push(`<span>${escapeHtml(data.archiveLocation)}</span>`);
   }
   let imageHtml = item.imageUrl
-    ? `<img class="publication-image" src="${escapeHtml(item.imageUrl)}" alt="img" loading="lazy" />`
+    ? `<img class="publication-image" data-zotero-src="${escapeHtml(item.imageUrl)}" alt="img" />`
     : '<span class="publication-image-placeholder" aria-hidden="true"></span>';
 
   return `
@@ -189,9 +189,62 @@ function getPublicationImageUrl(children) {
     return '';
   }
 
-  let imageUrl = new URL(attachment.links.enclosure.href);
-  imageUrl.searchParams.set('key', accessKey);
-  return imageUrl.toString();
+  // `.../file/view/url` returns a short-lived signed download URL that an <img> can load without credentials.
+  return `${attachment.links.enclosure.href.replace(/\/+$/, '')}/url`;
+}
+
+// Zotero rejects API keys in the query string of file requests and an <img> cannot send headers,
+// so the signed file URL is resolved via fetch (with the Zotero-API-Key header) and then assigned as src.
+const resolvedImageUrls = new Map();
+
+function resolveImageUrl(lookupUrl, forceRefresh = false) {
+  if (forceRefresh || !resolvedImageUrls.has(lookupUrl)) {
+    const promise = fetch(lookupUrl, { headers: { 'Zotero-API-Key': accessKey } })
+      .then((response) => {
+        if (!response.ok) throw new Error(`Zotero file lookup failed: ${response.status} ${response.statusText}`);
+        return response.text();
+      })
+      .then((text) => text.trim());
+    promise.catch(() => resolvedImageUrls.delete(lookupUrl));
+    resolvedImageUrls.set(lookupUrl, promise);
+  }
+  return resolvedImageUrls.get(lookupUrl);
+}
+
+async function loadPublicationImage(img) {
+  const lookupUrl = img.dataset.zoteroSrc;
+  if (!lookupUrl) return;
+  try {
+    img.src = await resolveImageUrl(lookupUrl);
+    // signed URLs expire quickly; if a cached one no longer works, fetch a fresh one once
+    img.addEventListener('error', async () => {
+      try {
+        img.src = await resolveImageUrl(lookupUrl, true);
+      } catch (error) {
+        console.warn('Failed to load publication image', error);
+      }
+    }, { once: true });
+  } catch (error) {
+    console.warn('Failed to load publication image', error);
+  }
+}
+
+const imageObserver = 'IntersectionObserver' in window
+  ? new IntersectionObserver((entries, observer) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        observer.unobserve(entry.target);
+        loadPublicationImage(entry.target);
+      }
+    }, { rootMargin: '200px' })
+  : null;
+
+function hydratePublicationImages(container) {
+  if (imageObserver) imageObserver.disconnect();
+  for (const img of container.querySelectorAll('img[data-zotero-src]')) {
+    if (imageObserver) imageObserver.observe(img);
+    else loadPublicationImage(img);
+  }
 }
 
 const pageSize = 25; // small pages are answered much faster by the Zotero API and are fetched in parallel
@@ -359,6 +412,7 @@ function renderPublications(items, query = '', onlyPeerReviewed = false) {
       <ul class="publication-list">${html}</ul>
     </div>
   `;
+  hydratePublicationImages(container);
 }
 
 async function renderZoteroPublications() {
