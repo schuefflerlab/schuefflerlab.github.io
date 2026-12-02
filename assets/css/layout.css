@@ -784,6 +784,17 @@ a:hover {
     flex-direction: column;
   }
 
+  .publication-image {
+    align-self: center;
+    width: 100%;
+    height: auto;
+    object-fit: contain;
+  }
+
+  .publication-image-placeholder {
+    display: none;
+  }
+
   .site-nav {
     width: 100%;
   }
