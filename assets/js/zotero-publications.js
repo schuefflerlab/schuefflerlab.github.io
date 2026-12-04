@@ -387,7 +387,7 @@ function getPublicationVenue(item) {
 }
 
 function isPeerReviewed(item) {
-  return item.data.itemType != "preprint" && !/workshop|jahrestagung|annual meeting|european congress|symposium|arXiv|biorxiv|in review/i.test(getPublicationVenue(item));
+  return item.data.itemType != "preprint" && item.data.itemType != "poster" && item.data.itemType != "presentation" || !/workshop|jahrestagung|annual meeting|european congress|symposium|arXiv|biorxiv|in review/i.test(getPublicationVenue(item));
 }
 
 function renderPublications(items, query = '', onlyPeerReviewed = false) {
